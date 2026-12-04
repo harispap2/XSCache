@@ -22,6 +22,7 @@ import chisel3.util._
 import xscache.coupledL2.utils.GatedSplittedSRAM
 import org.chipsalliance.cde.config.Parameters
 import utility.mbist.MbistPipeline
+import utility.sram.{DataBitInterleaving, DataInterleavedSRAM}
 
 class DSRequest(implicit p: Parameters) extends L2Bundle {
   val way = UInt(wayBits.W)
@@ -65,22 +66,6 @@ class DataStorage(implicit p: Parameters) extends L2Module {
     val wdata = Input(new DSBlock)
   })
 
-  // read data is set MultiCycle Path 2
-  val array = Module(new GatedSplittedSRAM(
-    gen = new DSECCBankBlock,
-    set = blocks,
-    way = 1,
-    dataSplit = dataSRAMSplit,
-    singlePort = true,
-    readMCP2 = true,
-    hasMbist = p(L2ParamKey).hasMbist,
-    hasSramCtl = p(L2ParamKey).hasSramCtl,
-    extraHold = true,
-    withClockGate = true
-  ))
-  array.io_en := io.en
-  private val mbistPl = MbistPipeline.PlaceMbistPipeline(1, "L2DataStorage", p(L2ParamKey).hasMbist)
-
   val arrayIdx = Cat(io.req.bits.way, io.req.bits.set)
   val wen = io.req.valid && io.req.bits.wen
   val ren = io.req.valid && !io.req.bits.wen
@@ -94,7 +79,34 @@ class DataStorage(implicit p: Parameters) extends L2Module {
   }
   arrayWrite.data := arrayWriteData
 
-  val arrayRead = array.io.r.resp.data(0)
+  val arrayRead = Wire(new DSECCBankBlock)
+  if (cacheParams.dataInterleaveDepth == 1) {
+    val array = Module(new GatedSplittedSRAM(
+      gen = new DSECCBankBlock, set = blocks, way = 1, dataSplit = dataSRAMSplit,
+      singlePort = true, readMCP2 = true, hasMbist = p(L2ParamKey).hasMbist,
+      hasSramCtl = p(L2ParamKey).hasSramCtl, extraHold = true, withClockGate = true))
+    array.io_en := io.en
+    array.io.w.apply(wen, arrayWrite, arrayIdx, 1.U)
+    array.io.r.apply(ren, arrayIdx)
+    arrayRead := array.io.r.resp.data.head
+  } else {
+    // MCP2 already prohibits consecutive requests. Use its second cycle for a grouped-row
+    // write merge, and retain the original two-cycle read response to MainPipe.
+    val encodedUnit = if (enableDataECC) encBankBits else dataBankBits
+    val layout = DataBitInterleaving.Layout(arrayWrite.getWidth, dataBankBits,
+      (0 until dataBankSplit).map(_ * encodedUnit), cacheParams.dataInterleaveDepth)
+    val array = DataInterleavedSRAM.storage(UInt(arrayWrite.getWidth.W), blocks, layout,
+      hasMbist = p(L2ParamKey).hasMbist, hasSramCtl = p(L2ParamKey).hasSramCtl,
+      suffix = "l2_data")
+    array.io.w.req.valid := io.en && wen
+    array.io.w.req.bits.apply(arrayWrite.asUInt, arrayIdx, 1.U)
+    array.io.r.req.valid := io.en && ren
+    array.io.r.req.bits.apply(arrayIdx)
+    when (io.en && wen) { assert(array.io.w.req.ready, "Interleaved L2 write missed MCP2 slot") }
+    when (io.en && ren) { assert(array.io.r.req.ready, "Interleaved L2 read missed MCP2 slot") }
+    arrayRead := RegEnable(array.io.r.resp.data.head, RegNext(io.en && ren, false.B)).asTypeOf(arrayRead)
+  }
+  private val mbistPl = MbistPipeline.PlaceMbistPipeline(1, "L2DataStorage", p(L2ParamKey).hasMbist)
   val dataRead = Wire(new DSBlock)
   val bankDataRead = if (enableDataECC) {
     Cat(VecInit(Seq.tabulate(dataBankSplit)(i => arrayRead.data(encBankBits * (i + 1) - 1, encBankBits * i)(dataBankBits - 1, 0))))
@@ -105,8 +117,6 @@ class DataStorage(implicit p: Parameters) extends L2Module {
 
   // make sure SRAM input signals will not change during the two cycles
   // TODO: This check is done elsewhere
-  array.io.w.apply(wen, arrayWrite, arrayIdx, 1.U)
-  array.io.r.apply(ren, arrayIdx)
 
   val error = if (enableDataECC) {
     // cacheParams.dataCode.decode(eccData).error && RegNext(RegNext(io.req.valid && !io.req.bits.wen))

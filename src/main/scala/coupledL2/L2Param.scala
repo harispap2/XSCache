@@ -124,6 +124,7 @@ case class L2Param(
   // ECC
   tagECC: Option[String] = None,
   dataECC: Option[String] = None,
+  dataInterleaveDepth: Int = 1,
   enableTagECC: Boolean = false,
   enableDataECC: Boolean = false,
   // DataCheck
@@ -149,6 +150,7 @@ case class L2Param(
   )
 
   def tagCode: Code = Code.fromString(tagECC)
+  require(Seq(1, 2, 4, 8).contains(dataInterleaveDepth), "L2 data interleaving depth must be 1/2/4/8")
   def dataCode: Code = Code.fromString(dataECC)
 
   def hasDFT: Boolean = hasMbist || hasSramCtl

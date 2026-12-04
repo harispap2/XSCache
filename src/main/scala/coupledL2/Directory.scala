@@ -221,7 +221,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   // Tag(ECC) R/W
   val tagWrite = if (enableTagECC) {
     Cat(VecInit(Seq.tabulate(tagBankSplit)(i =>
-      io.tagWReq.bits.wtag(tagBankBits * (i + 1) - 1, tagBankBits * i))).map(tag => cacheParams.dataCode.encode(tag)))
+      io.tagWReq.bits.wtag(tagBankBits * (i + 1) - 1, tagBankBits * i))).map(tag => cacheParams.tagCode.encode(tag)))
   } else {
     io.tagWReq.bits.wtag
   }
@@ -257,7 +257,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   val errorAll_s3 = if (enableTagECC) {
     tagRead_s3.map(x =>
       VecInit(Seq.tabulate(tagBankSplit)(i => x(encTagBankBits * (i + 1) - 1, encTagBankBits * i))).
-        map(tag => cacheParams.dataCode.decode(tag).error).reduce(_ | _)
+        map(tag => cacheParams.tagCode.decode(tag).error).reduce(_ | _)
     )
   } else {
     VecInit(Seq.fill(ways)(false.B))
