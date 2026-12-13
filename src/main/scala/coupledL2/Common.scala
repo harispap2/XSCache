@@ -20,6 +20,7 @@ package xscache.coupledL2
 import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
+import freechips.rocketchip.tilelink.TLMessages.{AccessAckData, GrantData}
 import freechips.rocketchip.tilelink.TLPermissions._
 import utility.{CachePoison, MemReqSource}
 import xscache.chi.{CHIREQ, HasCHIMsgParameters, MemAttr, MPAM, OrderEncodings}
@@ -49,6 +50,7 @@ class MergeTaskBundle(implicit p: Parameters) extends L2Bundle {
   val opcode = UInt(3.W) // type of the task operation
   val param = UInt(3.W)
   val sourceId = UInt(sourceIdBits.W) // tilelink sourceID
+  val reqSource = UInt(MemReqSource.reqSourceBits.W)
   val meta = new MetaEntry()
   val pc = pcBitOpt.map(_ => UInt(pcBitOpt.get.W))    // pc of demand req 
 }
@@ -120,6 +122,13 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   // for merged MSHR tasks(Acquire & late Prefetch)
   val mergeA = Bool()
   val aMergeTask = new MergeTaskBundle()
+
+  def dResponseHasData: Bool = {
+    val responseOpcode = Mux(mergeA, aMergeTask.opcode, opcode)
+    responseOpcode === GrantData || responseOpcode === AccessAckData
+  }
+
+  def dResponseSource: UInt = Mux(mergeA, aMergeTask.reqSource, reqSource)
 
   // Used for get data from ReleaseBuf when snoop hit with same PA 
   val snpHitRelease = Bool()
@@ -510,6 +519,17 @@ class PCrdGrantMatcher(val numPorts: Int) extends Module {
 class L2CacheErrorInfo(implicit p: Parameters) extends L2Bundle {
   val valid = Bool()
   val address = UInt(addressBits.W)
+}
+
+/** The BEU accepts a single L2 report and records the first address. */
+class L2ErrorSelector(bankCount: Int)(implicit p: Parameters) extends L2Module {
+  val io = IO(new Bundle {
+    val banks = Input(Vec(bankCount, new L2CacheErrorInfo))
+    val report = Output(new L2CacheErrorInfo)
+  })
+
+  io.report.valid := io.banks.map(_.valid).reduce(_ || _)
+  io.report.address := PriorityMux(io.banks.map(bank => bank.valid -> bank.address))
 }
 
 class IOCMOAll(implicit p: Parameters) extends Bundle {

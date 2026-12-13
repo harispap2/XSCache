@@ -543,8 +543,6 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
         in.b.bits.address := restoreAddress(slice.io.in.b.bits.address, i)
         slice.io.sliceId := i.U
 
-        slice.io.error.ready := enableECC.asBool // TODO: fix the datapath as optional
-
         slice.io.l2Flush.foreach(_ := io.l2Flush.getOrElse(false.B))
 
         slice.io.prefetch.zip(prefetcher).foreach {
@@ -712,18 +710,13 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
 
     // ECC error
     if (enableECC) {
-      val l2ECCArb = Module(new Arbiter(new L2CacheErrorInfo()(l2ECCParams), slices.size))
-      val slices_l2ECC = slices.zipWithIndex.map {
+      val errorSelector = Module(new L2ErrorSelector(slices.size)(l2ECCParams))
+      slices.zipWithIndex.foreach {
         case (s, i) =>
-          val sliceError = Wire(DecoupledIO(new L2CacheErrorInfo()(l2ECCParams)))
-          sliceError := s.io.error
-          sliceError.bits.address := restoreAddress(s.io.error.bits.address, i)
-          sliceError
+          errorSelector.io.banks(i).valid := s.io.error.valid
+          errorSelector.io.banks(i).address := restoreAddress(s.io.error.address, i)
       }
-      l2ECCArb.io.in <> VecInit(slices_l2ECC)
-      l2ECCArb.io.out.ready := true.B
-      io.error.valid := l2ECCArb.io.out.fire && l2ECCArb.io.out.bits.valid
-      io.error.address := l2ECCArb.io.out.bits.address
+      io.error := errorSelector.io.report
     } else {
       io.error.valid := false.B
       io.error.address := 0.U.asTypeOf(io.error.address)

@@ -825,6 +825,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       )
     )
     mp_grant.aMergeTask.sourceId := merge_task.sourceId
+    mp_grant.aMergeTask.reqSource := merge_task.reqSource
     mp_grant.aMergeTask.meta := MetaEntry(
       dirty = gotDirty || dirResult.hit && meta.dirty,
       state = Mux( // Acquire

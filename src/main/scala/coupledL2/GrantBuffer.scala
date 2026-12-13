@@ -131,6 +131,7 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
   mergeAtask.opcode := io.d_task.bits.task.aMergeTask.opcode
   mergeAtask.param := io.d_task.bits.task.aMergeTask.param
   mergeAtask.sourceId := io.d_task.bits.task.aMergeTask.sourceId
+  mergeAtask.reqSource := io.d_task.bits.task.aMergeTask.reqSource
   mergeAtask.meta := io.d_task.bits.task.aMergeTask.meta
   mergeAtask.set := io.d_task.bits.task.set
   mergeAtask.tag := io.d_task.bits.task.tag
@@ -156,7 +157,6 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
   mergeAtask.dsWen := io.d_task.bits.task.dsWen
   mergeAtask.wayMask := io.d_task.bits.task.wayMask
   mergeAtask.replTask := io.d_task.bits.task.replTask
-  mergeAtask.reqSource := io.d_task.bits.task.reqSource
   mergeAtask.mergeA := false.B
   mergeAtask.aMergeTask := 0.U.asTypeOf(new MergeTaskBundle)
   val inflight_insertIdx = PriorityEncoder(inflightGrant.map(!_.valid))

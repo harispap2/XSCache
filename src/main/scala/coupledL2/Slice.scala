@@ -205,8 +205,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   sinkC.io.c <> inBuf.c(io.in.c)
   io.in.d <> inBuf.d(grantBuf.io.d)
   grantBuf.io.e <> inBuf.e(io.in.e)
-  io.error.valid := RegNext(mainPipe.io.error.valid, false.B)
-  io.error.bits := RegNext(mainPipe.io.error.bits)
+  io.error := RegNext(mainPipe.io.error, 0.U.asTypeOf(new L2CacheErrorInfo))
 
   /* Connect downwards channels */
   io.out.tx.req <> txreq.io.out

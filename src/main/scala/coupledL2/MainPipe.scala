@@ -117,7 +117,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     // TODO
 
     /* ECC error*/
-    val error = ValidIO(new L2CacheErrorInfo)
+    val error = Output(new L2CacheErrorInfo)
 
     /* l2 flush (CMO All) */
     val cmoAllBlock = Option.when(cacheParams.enableL2Flush) (Input(Bool()))
@@ -685,8 +685,13 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     task.poisonMask.foreach(_ := mask)
     task.corrupt := mask.orR
   }
+  def attachDPoison(response: DecoupledIO[TaskWithData], mask: UInt): Unit = {
+    val task = response.bits.task
+    // A prefetch completion can also supply a merged demand with data.
+    attachPoison(task, response.bits.data, Mux(task.dResponseHasData, mask, 0.U))
+  }
   bufferedPoison_s3.foreach { mask =>
-    attachPoison(d_s3.bits.task, d_s3.bits.data, Mux(hasData_s3_tl, mask, 0.U))
+    attachDPoison(d_s3, mask)
     attachPoison(txdat_s3.bits.task, txdat_s3.bits.data, mask)
   }
 
@@ -808,7 +813,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   txdat_s4.bits.task := task_s4.bits
   txdat_s4.bits.data.data := data_s4
   task_s4.bits.poisonMask.foreach { mask =>
-    attachPoison(d_s4.bits.task, d_s4.bits.data, Mux(task_s4.bits.opcode(0), mask, 0.U))
+    attachDPoison(d_s4, mask)
     attachPoison(txdat_s4.bits.task, txdat_s4.bits.data, mask)
   }
 
@@ -884,7 +889,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   txdat_s5.bits.task.corrupt := task_s5.bits.corrupt || dataError_s5
   txdat_s5.bits.data.data := out_data_s5
   outPoison_s5.foreach { mask =>
-    attachPoison(d_s5.bits.task, d_s5.bits.data, Mux(task_s5.bits.opcode(0), mask, 0.U))
+    attachDPoison(d_s5, mask)
     attachPoison(txdat_s5.bits.task, txdat_s5.bits.data, mask)
   }
 
@@ -1012,7 +1017,6 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   arb(txrsp, io.toTXRSP, Some("toTXRSP"))
   arb(txdat, io.toTXDAT, Some("toTXDAT"))
 
-  io.error.valid := task_s5.valid
   val deferDataReport = if (p(L2ParamKey).deferClientDataError) {
     val source = task_s5.bits.reqSource
     val knownClient = source === MemReqSource.CPUInst.id.U ||
@@ -1026,38 +1030,35 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       !d_s5.bits.task.denied
   } else false.B
   val baseError = l2TagError_s5 || (io.toDS.error_s5 && !deferDataReport)
-  io.error.bits.valid := baseError
+  io.error.valid := task_s5.valid && baseError
+  val errorTask = WireDefault(task_s5.bits)
   def supportsPoison(source: UInt): Bool =
     Seq(MemReqSource.CPUInst, MemReqSource.L1InstPrefetch, MemReqSource.CPULoadData,
       MemReqSource.CPUStoreData, MemReqSource.CPUAtomicData, MemReqSource.L1DataPrefetch)
       .map(s => source === s.id.U).reduce(_ || _)
 
   if (outPoison_s5.isDefined) {
-    // L1 instruction/data clients negotiate the mask. Other receivers get
-    // the native corruption indication and a BEU report at this boundary.
-    val source = task_s5.bits.reqSource
-    val cacheClient = supportsPoison(source)
-    val unsupported = (txdat_s5.valid || (d_s5.valid && d_s5.bits.task.opcode(0) && !cacheClient)) &&
-      outPoison_s5.get.orR
-    // S3 and S4 may send buffered data directly. Include those exports too.
-    val txS3 = txdat_s3.valid && txdat_s3.bits.task.corrupt
-    val txS4 = txdat_s4.valid && txdat_s4.bits.task.corrupt
-    val unsupportedD3 = d_s3.valid && d_s3.bits.task.corrupt && !supportsPoison(d_s3.bits.task.reqSource)
-    val unsupportedD4 = d_s4.valid && d_s4.bits.task.corrupt && !supportsPoison(d_s4.bits.task.reqSource)
-    val earlyExport = txS3 || txS4 || unsupportedD3 || unsupportedD4
-    val toPoisonAwareClient = d_s5.valid && cacheClient && d_s5.bits.task.opcode(0) && !d_s5.bits.task.denied
+    // Use the stage that actually hands off the data, including buffered
+    // writebacks that leave the pipeline before a stage 5 task exists.
+    def needsExportReport(d: DecoupledIO[TaskWithData], txdat: DecoupledIO[TaskWithData]): Bool = {
+      val task = d.bits.task
+      (txdat.fire && txdat.bits.task.corrupt) ||
+        (d.fire && task.dResponseHasData && task.corrupt && !supportsPoison(task.dResponseSource))
+    }
+
+    val exportS3 = needsExportReport(d_s3, txdat_s3)
+    val exportS4 = needsExportReport(d_s4, txdat_s4)
+    val exportS5 = needsExportReport(d_s5, txdat_s5)
+    val response = d_s5.bits.task
+    val toPoisonAwareClient = d_s5.valid && supportsPoison(response.dResponseSource) &&
+      response.dResponseHasData && !response.denied
     val allowDelegation = p(L2ParamKey).deferClientDataError.B &&
       (toPoisonAwareClient || io.releaseBufWrite.valid)
-    io.error.bits.valid := l2TagError_s5 || (io.toDS.error_s5 && !allowDelegation) || unsupported || earlyExport
+    val detectS5 = task_s5.valid && (l2TagError_s5 || (io.toDS.error_s5 && !allowDelegation))
+    io.error.valid := exportS3 || exportS4 || exportS5 || detectS5
+    errorTask := Mux(exportS3, source_req_s3, Mux(exportS4, task_s4.bits, task_s5.bits))
   }
-  val errorTask = if (outPoison_s5.isDefined) {
-    val s3 = (txdat_s3.valid && txdat_s3.bits.task.corrupt) ||
-      (d_s3.valid && d_s3.bits.task.corrupt && !supportsPoison(d_s3.bits.task.reqSource))
-    val s4 = (txdat_s4.valid && txdat_s4.bits.task.corrupt) ||
-      (d_s4.valid && d_s4.bits.task.corrupt && !supportsPoison(d_s4.bits.task.reqSource))
-    Mux(s3, source_req_s3, Mux(s4, task_s4.bits, task_s5.bits))
-  } else task_s5.bits
-  io.error.bits.address := Cat(errorTask.tag, errorTask.set, errorTask.off)
+  io.error.address := Cat(errorTask.tag, errorTask.set, errorTask.off)
 
   /* CMO All Flush cacheline done if:
    cacheline is INVALID -> drop @s3
