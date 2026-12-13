@@ -93,6 +93,9 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
     d.denied := task.denied
     d.data := data
     d.corrupt := task.corrupt || task.denied
+    d.user.lift(CachePoisonKey).zip(task.poisonMask).foreach { case (field, mask) =>
+      field := Mux(task.opcode === GrantData || task.opcode === AccessAckData, mask, 0.U)
+    }
     d.echo.lift(IsKeywordKey).foreach(_ := false.B)
     d
   }
@@ -138,6 +141,7 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
   mergeAtask.needProbeAckData := io.d_task.bits.task.needProbeAckData
   mergeAtask.denied := io.d_task.bits.task.denied
   mergeAtask.corrupt := io.d_task.bits.task.corrupt || io.d_task.bits.task.denied
+  mergeAtask.poisonMask.zip(io.d_task.bits.task.poisonMask).foreach { case (out, mask) => out := mask }
   mergeAtask.mshrTask := io.d_task.bits.task.mshrTask
   mergeAtask.mshrId := io.d_task.bits.task.mshrId
   mergeAtask.aliasTask.foreach(_ := io.d_task.bits.task.aliasTask.getOrElse(0.U))
@@ -164,7 +168,7 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
   grantQueue.io.enq.bits.task.isKeyword.foreach(_ := grantQueue_enq_isKeyword)
   //grantQueue.io.enq.bits.task.isKeyword.foreach(_ := io.d_task.bits.task.isKeyword.getOrElse(false.B))
   grantQueue.io.enq.bits.grantid := inflight_insertIdx
-  val enqData = io.d_task.bits.data.asTypeOf(Vec(beatSize, new DSBeat))
+  val enqData = io.d_task.bits.data.data.asTypeOf(Vec(beatSize, new DSBeat))
   grantQueueData0.io.enq.valid := grantQueue.io.enq.valid
   grantQueueData0.io.enq.bits.data := enqData(0)
   grantQueueData1.io.enq.valid := grantQueue.io.enq.valid

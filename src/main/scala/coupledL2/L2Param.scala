@@ -127,6 +127,8 @@ case class L2Param(
   dataInterleaveDepth: Int = 1,
   enableTagECC: Boolean = false,
   enableDataECC: Boolean = false,
+  correctDataOnRead: Boolean = false,
+  deferClientDataError: Boolean = false,
   // DataCheck
   dataCheck: Option[String] = Some("oddparity"),
   enablePoison: Boolean = true,

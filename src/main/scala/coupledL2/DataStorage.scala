@@ -21,6 +21,7 @@ import chisel3._
 import chisel3.util._
 import xscache.coupledL2.utils.GatedSplittedSRAM
 import org.chipsalliance.cde.config.Parameters
+import utility.{CachePoison, CachePoisonWidthKey}
 import utility.mbist.MbistPipeline
 import utility.sram.{DataBitInterleaving, DataInterleavedSRAM}
 
@@ -37,6 +38,7 @@ class DSBeat(implicit p: Parameters) extends L2Bundle {
 
 class DSBlock(implicit p: Parameters) extends L2Bundle {
   val data = UInt(blockBits.W)
+  val poisonMask = CachePoison.field
 }
 
 class DSECCBankBlock(implicit p: Parameters) extends L2Bundle {
@@ -106,22 +108,51 @@ class DataStorage(implicit p: Parameters) extends L2Module {
     when (io.en && ren) { assert(array.io.r.req.ready, "Interleaved L2 read missed MCP2 slot") }
     arrayRead := RegEnable(array.io.r.resp.data.head, RegNext(io.en && ren, false.B)).asTypeOf(arrayRead)
   }
+  // Use the same address, access enables and two-cycle timing as the data array.
+  // A full line write installs a fresh mask, including zero on a healthy refill.
+  val storedPoison = io.wdata.poisonMask.map { mask =>
+    val array = Module(new GatedSplittedSRAM(
+      gen = UInt(mask.getWidth.W), set = blocks, way = 1, setSplit = (blocks / 1024).max(1),
+      singlePort = true, readMCP2 = true, hasMbist = p(L2ParamKey).hasMbist,
+      hasSramCtl = p(L2ParamKey).hasSramCtl, extraHold = true, withClockGate = true))
+    array.io_en := io.en
+    array.io.w.apply(wen, mask, arrayIdx, 1.U)
+    array.io.r.apply(ren, arrayIdx)
+    array.io.r.resp.data.head
+  }
   private val mbistPl = MbistPipeline.PlaceMbistPipeline(1, "L2DataStorage", p(L2ParamKey).hasMbist)
   val dataRead = Wire(new DSBlock)
+  // The write-side Cat puts the lowest-addressed codeword in the highest
+  // encoded slice. Keep that layout, but enumerate decoded data by address.
+  val encodedByAddress = if (enableDataECC) {
+    (0 until dataBankSplit).reverse.map(i => arrayRead.data(encBankBits * (i + 1) - 1, encBankBits * i))
+  } else Seq.empty
+  val decoded = encodedByAddress.map(cacheParams.dataCode.decode)
   val bankDataRead = if (enableDataECC) {
-    Cat(VecInit(Seq.tabulate(dataBankSplit)(i => arrayRead.data(encBankBits * (i + 1) - 1, encBankBits * i)(dataBankBits - 1, 0))))
+    val words = if (cacheParams.correctDataOnRead) {
+      decoded.map(word => Mux(word.uncorrectable, word.uncorrected, word.corrected))
+    } else {
+      encodedByAddress.map(_(dataBankBits - 1, 0))
+    }
+    VecInit(words).asUInt
   } else {
     arrayRead.data
   }
   dataRead.data := bankDataRead
+  dataRead.poisonMask.zip(storedPoison).foreach { case (out, stored) =>
+    val detected = if (enableDataECC) {
+      CachePoison.fromSlices(decoded.map(_.uncorrectable), p(CachePoisonWidthKey))
+    } else 0.U
+    out := stored | detected
+  }
 
   // make sure SRAM input signals will not change during the two cycles
   // TODO: This check is done elsewhere
 
   val error = if (enableDataECC) {
     // cacheParams.dataCode.decode(eccData).error && RegNext(RegNext(io.req.valid && !io.req.bits.wen))
-    VecInit(Seq.tabulate(dataBankSplit)(i => arrayRead.data(encBankBits * (i + 1) - 1, encBankBits * i))).
-      map(data => cacheParams.dataCode.decode(data).error).reduce(_ | _) && RegNext(RegNext(io.req.valid && !io.req.bits.wen))
+    decoded.map(word => if (cacheParams.correctDataOnRead) word.uncorrectable else word.error)
+      .reduce(_ || _) && RegNext(RegNext(io.req.valid && !io.req.bits.wen))
   } else {
     false.B
   }

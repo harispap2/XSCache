@@ -45,20 +45,35 @@ class MSHRBuffer(wPorts: Int = 1)(implicit p: Parameters) extends L2Module {
   })
 
   val buffer = Reg(Vec(mshrsAll, Vec(beatSize, UInt((beatBytes * 8).W))))
+  val poison = io.resp.data.poisonMask.map { mask =>
+    val bitsPerBeat = (mask.getWidth / beatSize).max(1)
+    Reg(Vec(mshrsAll, Vec(beatSize, UInt(bitsPerBeat.W))))
+  }
 
-  buffer.zipWithIndex.foreach {
-    case (block, i) =>
-      val wens = VecInit(io.w.map(w => w.valid && w.bits.id === i.U)).asUInt
-      assert(PopCount(wens) <= 2.U, "triple write to the same MSHR buffer entry")
+  for ((block, id) <- buffer.zipWithIndex) {
+    val writes = io.w.map(w => w.valid && w.bits.id === id.U)
+    assert(PopCount(writes) <= 2.U, "triple write to the same MSHR buffer entry")
 
-      val w_data = PriorityMux(wens, io.w.map(_.bits.data))
-      val w_beatSel = PriorityMux(wens, io.w.map(_.bits.beatMask))
-      when(wens.orR) {
-        // block := w_data
-        block.zip(w_beatSel.asBools).zipWithIndex.foreach { case ((beat, sel), i) =>
-          when (sel) { beat := w_data.data((i+1) * beatBytes * 8 - 1, i * beatBytes * 8) }
+    for ((beat, index) <- block.zipWithIndex) {
+      val select = io.w.zip(writes).map { case (w, valid) => valid && w.bits.beatMask(index) }
+      val values = io.w.map(_.bits.data.data((index + 1) * beatBytes * 8 - 1, index * beatBytes * 8))
+      when (select.reduce(_ || _)) {
+        beat := PriorityMux(select, values)
+        poison.foreach { masks =>
+          val bitsPerBeat = masks(id)(index).getWidth
+          val values = io.w.map { w =>
+            val mask = w.bits.data.poisonMask.get
+            if (mask.getWidth == 1) mask else mask((index + 1) * bitsPerBeat - 1, index * bitsPerBeat)
+          }
+          masks(id)(index) := PriorityMux(select, values)
         }
       }
+    }
+  }
+
+  io.resp.data.poisonMask.zip(poison).foreach { case (out, masks) =>
+    val lineMask = masks(io.r.bits.id(log2Ceil(mshrsAll) - 1, 0)).asUInt
+    out := RegEnable(if (out.getWidth == 1) lineMask.orR.asUInt else lineMask, io.r.valid)
   }
 
   val rdata = buffer(io.r.bits.id).asUInt

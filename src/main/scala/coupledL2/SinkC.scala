@@ -22,7 +22,7 @@ import chisel3.util._
 import freechips.rocketchip.tilelink._
 import freechips.rocketchip.tilelink.TLMessages._
 import org.chipsalliance.cde.config.Parameters
-import utility.{MemReqSource, XSPerfAccumulate, TwoLevelRRArbiter, ArbPerf}
+import utility.{CachePoison, CachePoisonKey, MemReqSource, XSPerfAccumulate, TwoLevelRRArbiter, ArbPerf}
 import xscache.coupledL2.utils._
 
 class PipeBufferResp(implicit p: Parameters) extends L2Bundle {
@@ -66,6 +66,12 @@ class SinkC(implicit p: Parameters) extends L2Module {
   // in other words, different addresses will not interleave
   val nextPtrReg = RegEnable(nextPtr, 0.U.asTypeOf(nextPtr), io.c.fire && isRelease && first && hasData)
 
+  val cPoison = CachePoison.field.map { mask =>
+    CachePoison.fromLink(io.c.bits.user.lift(CachePoisonKey), io.c.bits.corrupt && hasData, mask.getWidth)
+  }
+  val firstPoison = cPoison.map(mask => RegEnable(mask, io.c.fire && first))
+  val linePoison = cPoison.zip(firstPoison).map { case (current, saved) => Mux(first, current, current | saved) }
+
   def toTaskBundle(c: TLBundleC): TaskBundle = {
     val task = Wire(new TaskBundle)
     task := 0.U.asTypeOf(new TaskBundle)
@@ -82,6 +88,10 @@ class SinkC(implicit p: Parameters) extends L2Module {
     task.size := c.size
     task.sourceId := c.source
     task.corrupt := c.corrupt && (c.opcode === ProbeAckData || c.opcode === ReleaseData)
+    task.poisonMask.zip(linePoison).foreach { case (out, mask) =>
+      out := Mux(c.opcode(0), mask, 0.U)
+      task.corrupt := out.orR
+    }
     task.denied := c.corrupt && (c.opcode === ProbeAck || c.opcode === Release)
     task.bufIdx := 0.U(bufIdxBits.W)
     task.needProbeAckData := false.B
@@ -166,6 +176,7 @@ class SinkC(implicit p: Parameters) extends L2Module {
   io.releaseBufWrite.valid := io.c.valid && io.c.bits.opcode === ProbeAckData && last
   io.releaseBufWrite.bits.id := 0.U(mshrBits.W) // id is given by MSHRCtl by comparing address to the MSHRs
   io.releaseBufWrite.bits.data.data := Cat(io.c.bits.data, probeAckDataBuf)
+  io.releaseBufWrite.bits.data.poisonMask.zip(linePoison).foreach { case (out, mask) => out := mask }
   io.releaseBufWrite.bits.beatMask := Fill(beatSize, true.B)
 
   // C-Release, with new data, comes before repl-Release writes old refill data back to DS
@@ -183,6 +194,9 @@ class SinkC(implicit p: Parameters) extends L2Module {
   io.refillBufWrite.valid := RegNext(io.task.fire && io.task.bits.opcode === ReleaseData && newdataMask.orR, false.B)
   io.refillBufWrite.bits.id := RegNext(OHToUInt(newdataMask))
   io.refillBufWrite.bits.data.data := dataBuf(RegNext(io.task.bits.bufIdx)).asUInt
+  io.refillBufWrite.bits.data.poisonMask.zip(io.task.bits.poisonMask).foreach { case (out, mask) =>
+    out := RegEnable(mask, io.task.fire)
+  }
   io.refillBufWrite.bits.beatMask := Fill(beatSize, true.B)
 
   io.c.ready := !isRelease || !first || !full

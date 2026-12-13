@@ -60,6 +60,13 @@ class RXDAT(implicit p: Parameters) extends CoupledL2Module {
   io.refillBufWrite.bits.id := io.out.bits.txnID
   io.refillBufWrite.bits.data.data := Fill(beatSize, io.out.bits.data)
   io.refillBufWrite.bits.beatMask := Cat(last, first)
+  io.refillBufWrite.bits.data.poisonMask.foreach { out =>
+    val unknown = io.out.bits.respErr === RespErrEncodings.DERR ||
+      io.out.bits.respErr === RespErrEncodings.NDERR || dataCheck
+    val beat = CachePoison.normalize(io.out.bits.poison.getOrElse(0.U((beatBytes / 8).W)), unknown)
+    val words = Fill(beatSize, beat)
+    out := CachePoison.fromWords(words, out.getWidth)
+  }
 
   /* Response to MSHR */
   io.in.valid := (first || last) && io.out.valid

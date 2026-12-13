@@ -471,7 +471,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   source_req_s3.isKeyword.foreach(_ := req_s3.isKeyword.getOrElse(false.B))
 
   /* ======== Interact with DS ======== */
-  val data_s3 = Mux(io.releaseBufResp_s3.valid, io.releaseBufResp_s3.bits.data, io.refillBufResp_s3.bits.data)
+  val bufferedLine_s3 = Mux(io.releaseBufResp_s3.valid, io.releaseBufResp_s3.bits, io.refillBufResp_s3.bits)
+  val data_s3 = bufferedLine_s3.data
+  val bufferedPoison_s3 = bufferedLine_s3.poisonMask.map { mask =>
+    CachePoison.normalize(mask, source_req_s3.corrupt)
+  }
   val c_releaseData_s3 = io.bufResp.data.asUInt
   val hasData_s3_tl = source_req_s3.opcode(0) // whether to respond data to TileLink-side
   val hasData_s3_chi = source_req_s3.toTXDAT // whether to respond data to CHI-side
@@ -513,6 +517,12 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       io.refillBufResp_s3.bits.data
     )
   )
+
+  io.toDS.wdata_s3.poisonMask.foreach { out =>
+    val bufferedWrite = Mux(req_s3.useProbeData, io.releaseBufResp_s3.bits, io.refillBufResp_s3.bits)
+    out := Mux(mshr_req_s3, CachePoison.normalize(bufferedWrite.poisonMask.get, req_s3.corrupt),
+      req_s3.poisonMask.get)
+  }
 
   /* ======== Read DS and store data in Buffer ======== */
   // A: need_write_releaseBuf indicates that DS should be read and the data will be written into ReleaseBuffer
@@ -670,6 +680,15 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   d_s3.bits.task := source_req_s3
   d_s3.bits.task.opcode := Mux(mshr_req_s3, req_s3.opcode, sink_resp_s3.bits.opcode)
   d_s3.bits.data.data := data_s3
+  def attachPoison(task: TaskBundle, data: DSBlock, mask: UInt): Unit = {
+    data.poisonMask.foreach(_ := mask)
+    task.poisonMask.foreach(_ := mask)
+    task.corrupt := mask.orR
+  }
+  bufferedPoison_s3.foreach { mask =>
+    attachPoison(d_s3.bits.task, d_s3.bits.data, Mux(hasData_s3_tl, mask, 0.U))
+    attachPoison(txdat_s3.bits.task, txdat_s3.bits.data, mask)
+  }
 
   when (task_s3.valid) {
     OneHot.checkOneHot(Seq(isTXREQ_s3, isTXRSP_s3, isTXDAT_s3, isD_s3))
@@ -703,7 +722,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     task_s3.valid && task_s3.bits.fromB && source_req_s3.metaWen && !source_req_s3.meta.dirty
   )
 
-  io.nestedwbData := c_releaseData_s3.asTypeOf(new DSBlock)
+  io.nestedwbData.data := c_releaseData_s3
+  io.nestedwbData.poisonMask.zip(req_s3.poisonMask).foreach { case (out, mask) => out := mask }
   
   // TODO: add nested writeback from Snoop
 
@@ -751,6 +771,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   when (task_s3.valid && !req_drop_s3) {
     task_s4.bits := source_req_s3
+    task_s4.bits.poisonMask.zip(bufferedPoison_s3).foreach { case (out, mask) => out := mask }
 
     when (!task_s3.bits.mshrTask && need_mshr_s3) {
       task_s4.bits.mshrId := io.fromMSHRCtl.mshr_alloc_ptr
@@ -786,6 +807,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   txrsp_s4.bits := task_s4.bits
   txdat_s4.bits.task := task_s4.bits
   txdat_s4.bits.data.data := data_s4
+  task_s4.bits.poisonMask.foreach { mask =>
+    attachPoison(d_s4.bits.task, d_s4.bits.data, Mux(task_s4.bits.opcode(0), mask, 0.U))
+    attachPoison(txdat_s4.bits.task, txdat_s4.bits.data, mask)
+  }
 
   /* ======== Stage 5 ======== */
   val task_s5 = RegInit(0.U.asTypeOf(Valid(new TaskBundle())))
@@ -814,8 +839,12 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   }
   val rdata_s5 = io.toDS.rdata_s5.data
   val dataError_s5 = io.toDS.error_s5 || dataMetaError_s5
-  val l2Error_s5 = l2TagError_s5 || io.toDS.error_s5
-  val out_data_s5 = Mux(task_s5.bits.mshrTask || task_s5.bits.snpHitReleaseWithData, data_s5, rdata_s5)
+  val bufferedResponse_s5 = task_s5.bits.mshrTask || task_s5.bits.snpHitReleaseWithData
+  val out_data_s5 = Mux(bufferedResponse_s5, data_s5, rdata_s5)
+  val dsPoison_s5 = io.toDS.rdata_s5.poisonMask.map { mask =>
+    CachePoison.normalize(mask, dataMetaError_s5)
+  }
+  val outPoison_s5 = dsPoison_s5.map(mask => Mux(bufferedResponse_s5, task_s5.bits.poisonMask.get, mask))
   val chnl_fire_s5 = d_s5.fire || txreq_s5.fire || txrsp_s5.fire || txdat_s5.fire
 
   // TODO: check this
@@ -835,6 +864,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.releaseBufWrite.valid := task_s5.valid && need_write_releaseBuf_s5
   io.releaseBufWrite.bits.id := task_s5.bits.mshrId
   io.releaseBufWrite.bits.data.data := rdata_s5
+  io.releaseBufWrite.bits.data.poisonMask.zip(dsPoison_s5).foreach { case (out, mask) => out := mask }
   io.releaseBufWrite.bits.beatMask := Fill(beatSize, true.B)
 
   val chnl_valid_s5 = task_s5.valid && !RegNext(chnl_fire_s4, false.B) && !RegNextN(chnl_fire_s3, 2, Some(false.B))
@@ -853,6 +883,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   txdat_s5.bits.task.denied := tagError_s5
   txdat_s5.bits.task.corrupt := task_s5.bits.corrupt || dataError_s5
   txdat_s5.bits.data.data := out_data_s5
+  outPoison_s5.foreach { mask =>
+    attachPoison(d_s5.bits.task, d_s5.bits.data, Mux(task_s5.bits.opcode(0), mask, 0.U))
+    attachPoison(txdat_s5.bits.task, txdat_s5.bits.data, mask)
+  }
 
   /* ======== BlockInfo ======== */
   // if s2/s3 might write Dir, we must block s1 sink entrance
@@ -979,8 +1013,51 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   arb(txdat, io.toTXDAT, Some("toTXDAT"))
 
   io.error.valid := task_s5.valid
-  io.error.bits.valid := l2Error_s5 // if not enableECC, should be false
-  io.error.bits.address := Cat(task_s5.bits.tag, task_s5.bits.set, task_s5.bits.off)
+  val deferDataReport = if (p(L2ParamKey).deferClientDataError) {
+    val source = task_s5.bits.reqSource
+    val knownClient = source === MemReqSource.CPUInst.id.U ||
+      source === MemReqSource.CPULoadData.id.U
+    val returnsData = task_s5.bits.opcode === GrantData ||
+      task_s5.bits.opcode === AccessAckData
+    // Delegate only explicitly corrupt L1 load/fetch data. Backpressure does
+    // not change the receiver's ability to carry corruption. Tag errors and
+    // transfers to other endpoints still report at L2.
+    d_s5.valid && knownClient && returnsData && d_s5.bits.task.corrupt &&
+      !d_s5.bits.task.denied
+  } else false.B
+  val baseError = l2TagError_s5 || (io.toDS.error_s5 && !deferDataReport)
+  io.error.bits.valid := baseError
+  def supportsPoison(source: UInt): Bool =
+    Seq(MemReqSource.CPUInst, MemReqSource.L1InstPrefetch, MemReqSource.CPULoadData,
+      MemReqSource.CPUStoreData, MemReqSource.CPUAtomicData, MemReqSource.L1DataPrefetch)
+      .map(s => source === s.id.U).reduce(_ || _)
+
+  if (outPoison_s5.isDefined) {
+    // L1 instruction/data clients negotiate the mask. Other receivers get
+    // the native corruption indication and a BEU report at this boundary.
+    val source = task_s5.bits.reqSource
+    val cacheClient = supportsPoison(source)
+    val unsupported = (txdat_s5.valid || (d_s5.valid && d_s5.bits.task.opcode(0) && !cacheClient)) &&
+      outPoison_s5.get.orR
+    // S3 and S4 may send buffered data directly. Include those exports too.
+    val txS3 = txdat_s3.valid && txdat_s3.bits.task.corrupt
+    val txS4 = txdat_s4.valid && txdat_s4.bits.task.corrupt
+    val unsupportedD3 = d_s3.valid && d_s3.bits.task.corrupt && !supportsPoison(d_s3.bits.task.reqSource)
+    val unsupportedD4 = d_s4.valid && d_s4.bits.task.corrupt && !supportsPoison(d_s4.bits.task.reqSource)
+    val earlyExport = txS3 || txS4 || unsupportedD3 || unsupportedD4
+    val toPoisonAwareClient = d_s5.valid && cacheClient && d_s5.bits.task.opcode(0) && !d_s5.bits.task.denied
+    val allowDelegation = p(L2ParamKey).deferClientDataError.B &&
+      (toPoisonAwareClient || io.releaseBufWrite.valid)
+    io.error.bits.valid := l2TagError_s5 || (io.toDS.error_s5 && !allowDelegation) || unsupported || earlyExport
+  }
+  val errorTask = if (outPoison_s5.isDefined) {
+    val s3 = (txdat_s3.valid && txdat_s3.bits.task.corrupt) ||
+      (d_s3.valid && d_s3.bits.task.corrupt && !supportsPoison(d_s3.bits.task.reqSource))
+    val s4 = (txdat_s4.valid && txdat_s4.bits.task.corrupt) ||
+      (d_s4.valid && d_s4.bits.task.corrupt && !supportsPoison(d_s4.bits.task.reqSource))
+    Mux(s3, source_req_s3, Mux(s4, task_s4.bits, task_s5.bits))
+  } else task_s5.bits
+  io.error.bits.address := Cat(errorTask.tag, errorTask.set, errorTask.off)
 
   /* CMO All Flush cacheline done if:
    cacheline is INVALID -> drop @s3

@@ -53,7 +53,7 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   queue.io.enq.valid := io.in.valid
   queue.io.enq.bits := io.in.bits.task
   io.in.ready := queue.io.enq.ready
-  val enqData = io.in.bits.data.asTypeOf(Vec(beatSize, new DSBeat))
+  val enqData = io.in.bits.data.data.asTypeOf(Vec(beatSize, new DSBeat))
   queueData0.io.enq.valid := io.in.valid
   queueData0.io.enq.bits := enqData(0)
   queueData1.io.enq.valid := io.in.valid
@@ -91,7 +91,8 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   when (queue.io.deq.fire) {
     beatValids.foreach(_ := true.B)
     taskR.task := queue.io.deq.bits
-    taskR.data := Cat(queueData1.io.deq.bits.data, queueData0.io.deq.bits.data).asTypeOf(new DSBlock)
+    taskR.data.data := Cat(queueData1.io.deq.bits.data, queueData0.io.deq.bits.data)
+    taskR.data.poisonMask.zip(queue.io.deq.bits.poisonMask).foreach { case (out, mask) => out := mask }
   }
 
   val data = taskR.data.data

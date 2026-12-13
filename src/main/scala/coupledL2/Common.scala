@@ -21,7 +21,7 @@ import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.tilelink.TLPermissions._
-import utility.MemReqSource
+import utility.{CachePoison, MemReqSource}
 import xscache.chi.{CHIREQ, HasCHIMsgParameters, MemAttr, MPAM, OrderEncodings}
 
 abstract class L2Module(implicit val p: Parameters) extends Module with HasCoupledL2Parameters
@@ -75,6 +75,7 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   val needProbeAckData = Bool()           // only used for SinkB reqs, whether L3 needs probeAckData
   val denied = Bool()
   val corrupt = Bool()
+  val poisonMask = CachePoison.field
 
   // MSHR may send Release(Data) or Grant(Data) or ProbeAck(Data) through Main Pipe
   val mshrTask = Bool()                   // is task from mshr
