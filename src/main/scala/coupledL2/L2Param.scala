@@ -124,6 +124,8 @@ case class L2Param(
   // ECC
   tagECC: Option[String] = None,
   dataECC: Option[String] = None,
+  // Data bits per L2 data ECC codeword (64 = SECDED-64: 8 codewords per 64-byte line; 128 = the original 4)
+  dataECCUnitBits: Int = 128,
   dataInterleaveDepth: Int = 1,
   enableTagECC: Boolean = false,
   enableDataECC: Boolean = false,
@@ -154,6 +156,8 @@ case class L2Param(
   def tagCode: Code = Code.fromString(tagECC)
   require(Seq(1, 2, 4, 8).contains(dataInterleaveDepth), "L2 data interleaving depth must be 1/2/4/8")
   def dataCode: Code = Code.fromString(dataECC)
+  require(Seq(64, 128, 256, 512).contains(dataECCUnitBits) && dataECCUnitBits <= blockBytes * 8,
+    "L2 data ECC unit must be 64, 128, 256 or 512 bits and fit in a line")
 
   def hasDFT: Boolean = hasMbist || hasSramCtl
 }

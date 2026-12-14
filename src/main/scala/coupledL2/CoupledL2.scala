@@ -94,13 +94,14 @@ trait HasCoupledL2Parameters {
   def enableTagSRAMSplit = encTagBankBits % (tagSRAMSplit / tagBankSplit) == 0
   def eccTagBankBits = encTagBankBits - tagBankBits
   def enableDataECC = cacheParams.enableDataECC
-  def dataBankSplit = 4
+  def dataBankSplit = blockBits / cacheParams.dataECCUnitBits   // ECC codewords per line (4 for 128-bit, 8 for 64-bit)
   def dataSRAMSplit = 4
   def wordBits = 64
   def bankWords = blockBits / wordBits / dataBankSplit
   def dataBankBits = wordBits * bankWords
   def encBankBits = cacheParams.dataCode.width(dataBankBits)
-  def encDataPadBits = 0 // recaculate if any split changes
+  // pad the encoded line to a multiple of the SRAM split (0 for SECDED-128: 4 x 137 = 548, and SECDED-64: 8 x 72 = 576)
+  def encDataPadBits = (dataSRAMSplit - (encBankBits * dataBankSplit) % dataSRAMSplit) % dataSRAMSplit
 
   // Prefetch
   def prefetchers = cacheParams.prefetch
